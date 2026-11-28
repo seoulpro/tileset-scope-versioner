@@ -113,7 +113,12 @@ tileset-scope-version --version
 ```
 
 Generated `asset.tilesetVersion` values are removed before hashing, so writing
-them does not create a self-invalidating loop. Output files and `.DS_Store`
+them does not create a self-invalidating loop. Existing Brotli siblings of
+discovered manifests are derived files and are excluded from the scope hash.
+With `--write-standard`, the publisher verifies and refreshes these siblings,
+including stale encodings of an otherwise current manifest. Static servers
+can use the identity representation during replacement. Run one publisher per
+staging directory and switch the completed directory into service. Output files and `.DS_Store`
 files are excluded as well. Local references that escape the asset root and
 symbolic links inside a scope are rejected.
 
