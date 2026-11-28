@@ -640,3 +640,31 @@ test("validates top-level build and publish options", async () => {
     /parent is not a directory/,
   );
 });
+
+test("standard publication repairs existing Brotli siblings without rotating their scope", async (t) => {
+  const { brotliCompressSync, brotliDecompressSync } = await import("node:zlib");
+  const root = await createFixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const name = "north/tileset.json";
+  const file = path.join(root, name);
+  const sibling = file + ".br";
+  const stale = brotliCompressSync(await readFile(file));
+  await writeFile(sibling, stale);
+  const publish = (options = {}) => publishScopedVersions({ root, writeStandard: true, ...options });
+  const dry = await publish({ dryRun: true });
+  assert.deepEqual(await readFile(sibling), stale);
+  const first = await publish();
+  assert.deepEqual(versionsById(first), versionsById(dry));
+  assert.ok(first.writtenFiles.includes(name + ".br"));
+  assert.deepEqual(brotliDecompressSync(await readFile(sibling)), await readFile(file));
+  assert.ok(!(await publish()).writtenFiles.includes(name + ".br"));
+  for (const broken of [stale, Buffer.from("invalid")]) {
+    await writeFile(sibling, broken);
+    const repaired = await publish();
+    assert.deepEqual(repaired.changedScopes, []);
+    assert.deepEqual(brotliDecompressSync(await readFile(sibling)), await readFile(file));
+  }
+  await assert.rejects(publish({ stateFile: name + ".br" }), /overlap/);
+  await assert.rejects(publish({ additionalScopes: [{ id: "compressed", path: name + ".br" }] }), /overlap/);
+  await assert.rejects(stat(path.join(root, "south/tileset.json.br")), { code: "ENOENT" });
+});

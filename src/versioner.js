@@ -11,6 +11,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+import { brotliCompress, brotliDecompress } from "node:zlib";
+
+const compress = promisify(brotliCompress);
+const decompress = promisify(brotliDecompress);
 
 import { discoverExternalTilesets } from "./discover.js";
 
@@ -454,23 +459,22 @@ const existingFileMode = async (file) => {
   }
 };
 
-const writeJsonAtomic = async ({
+const jsonBytes = (value) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+
+const writeBytesAtomic = async ({
   root,
   file,
-  value,
+  bytes,
   label,
+  previousMode,
 }) => {
   await assertSafeOutputPath(root, file, label);
   await mkdir(path.dirname(file), { recursive: true });
   await assertSafeOutputPath(root, file, label);
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  const mode = await existingFileMode(file);
+  const mode = (await existingFileMode(file)) ?? previousMode;
   try {
-    await writeFile(
-      temporary,
-      `${JSON.stringify(value, null, 2)}\n`,
-      mode === undefined ? "utf8" : { encoding: "utf8", mode },
-    );
+    await writeFile(temporary, bytes, { mode, flag: "wx" });
     await assertSafeOutputPath(root, file, label);
     await rename(temporary, file);
   } catch (error) {
@@ -486,7 +490,8 @@ const writeStandardVersions = async ({ root, scopes, versionMap }) => {
     const version = versions.get(scope.id);
     for (const manifest of scope.manifests) {
       const file = path.join(root, manifest);
-      const document = JSON.parse(await readFile(file, "utf8"));
+      const original = await readFile(file);
+      const document = JSON.parse(original.toString("utf8"));
       if (
         document.asset !== undefined
         && (
@@ -498,21 +503,43 @@ const writeStandardVersions = async ({ root, scopes, versionMap }) => {
         throw new TypeError(`${manifest}: asset must be an object`);
       }
       document.asset ??= {};
-      if (document.asset.tilesetVersion === version) continue;
+      const changed = document.asset.tilesetVersion !== version;
       document.asset.tilesetVersion = version;
-      updates.push({ file, manifest, document });
+      const bytes = changed ? jsonBytes(document) : original;
+      const sibling = file + ".br";
+      const mode = await existingFileMode(sibling);
+      if (changed || mode !== undefined) {
+        await existingFileMode(file);
+        updates.push({ file, manifest, changed, bytes, sibling, mode });
+      }
     }
   }
-  await Promise.all(updates.map(({ file }) => existingFileMode(file)));
+
   const written = [];
-  for (const update of updates) {
-    await writeJsonAtomic({
-      root,
-      file: update.file,
-      value: update.document,
-      label: `tileset manifest ${update.manifest}`,
-    });
-    written.push(update.manifest);
+  for (const { file, manifest, changed, bytes, sibling, mode } of updates) {
+    let compressed;
+    if (mode !== undefined) {
+      if (!changed) {
+        const decoded = await decompress(await readFile(sibling), {
+          maxOutputLength: bytes.length,
+        }).catch(() => null);
+        if (decoded?.equals(bytes)) continue;
+      }
+      compressed = await compress(bytes);
+      if (!(await decompress(compressed)).equals(bytes)) {
+        throw new Error(`Brotli verification failed for ${manifest}`);
+      }
+      // Static servers must fall back to identity while the manifest changes.
+      await rm(sibling);
+    }
+    if (changed) {
+      await writeBytesAtomic({ root, file, bytes, label: manifest });
+      written.push(manifest);
+    }
+    if (compressed) {
+      await writeBytesAtomic({ root, file: sibling, bytes: compressed, label: manifest + ".br", previousMode: mode });
+      written.push(manifest + ".br");
+    }
   }
   return written;
 };
@@ -541,7 +568,7 @@ const assertSafeOutputLocations = ({
   ]);
   for (const output of outputs) {
     for (const manifest of manifestPaths) {
-      if (pathsOverlap(output.location.relative, manifest)) {
+      if (pathsOverlap(output.location.relative, manifest) || pathsOverlap(output.location.relative, manifest + ".br")) {
         throw new RangeError(
           `${output.label} must not overlap tileset manifest ${manifest}`,
         );
@@ -636,6 +663,11 @@ export const buildScopedVersionMap = async (options = {}) => {
     sidecar: sidecarLocation,
     manifests: discovered,
   });
+  for (const { manifest } of discovered) {
+    const sibling = manifest + ".br";
+    await existingFileMode(path.join(absoluteRoot, sibling));
+    ignoredFiles.add(sibling);
+  }
   const automaticScopes = groupDiscoveredScopes(
     discovered,
     rootTilesetLocation.relative,
@@ -651,6 +683,9 @@ export const buildScopedVersionMap = async (options = {}) => {
       { label: "stateFile", location: stateLocation },
       { label: "sidecarFile", location: sidecarLocation },
     ]);
+    if (ignoredFiles.has(normalized.path)) {
+      throw new RangeError(`scope ${scope.id} overlaps a generated output`);
+    }
     extras.push(normalized);
   }
   ensureUniqueScopes([...automaticScopes, ...extras]);
@@ -782,24 +817,24 @@ export const publishScopedVersions = async (options = {}) => {
     }));
   }
   if (!dryRun) {
-    await writeJsonAtomic({
+    await writeBytesAtomic({
       root: built.root,
       file: built.sidecarFile,
-      value: built.versionMap,
+      bytes: jsonBytes(built.versionMap),
       label: "sidecarFile",
     });
     writtenFiles.push(toPosix(path.relative(built.root, built.sidecarFile)));
-    await writeJsonAtomic({
+    await writeBytesAtomic({
       root: built.root,
       file: built.stateFile,
       label: "stateFile",
-      value: {
+      bytes: jsonBytes({
         schemaVersion: 1,
         algorithm: "sha256",
         generatedAt: built.versionMap.generatedAt,
         fingerprints: built.fingerprints,
         scopeSignatures,
-      },
+      }),
     });
     writtenFiles.push(toPosix(path.relative(built.root, built.stateFile)));
   }
